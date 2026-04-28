@@ -13,6 +13,42 @@ from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
 from fla.utils import input_guard
 
 
+# =====================================================================
+# 표기 규약 (주석/shape annotation):
+#   B: batch size, L: sequence length, H: number of heads
+#   D: per-head dimension. 코드 이해를 위해 head_k_dim == head_v_dim == D 가정.
+#      (실제로는 expand_k, expand_v 별도 → head_k_dim != head_v_dim 가능)
+#   N: number of variable-length sequences (varlen 모드). N+1 = len(cu_seqlens).
+#   NK, NV: K/V 축 분할 program 수.   BK, BV: per-program block size.
+# 주: Triton kernel 인자 K, V, T 식별자는 그대로 유지 (kernel-side 관습).
+#     주석상 shape annotation에서는 D, L 사용 — 동일 대상.
+# =====================================================================
+
+# =====================================================================
+# Forward Triton kernel: token-by-token recurrent delta rule
+#
+# Delta rule (per token):
+#   v'_t = v_t - S_{t-1} k_t              # 현재 key로 이전 state에서 예측한 v
+#   u_t  = v'_t                           # 저장 (backward에서 재사용)
+#   v_t  ← β_t · v'_t                     # gate 적용
+#   S_t  = S_{t-1} + v_t k_t^T            # state outer-product update
+#   o_t  = S_t q_t                        # output
+#
+# Tensor 모양 (kernel 외부 관점):
+#   q, k:  [B, L, H, D]    v: [B, L, H, D]
+#   beta:  [B, L, H]  (스칼라) or [B, L, H, D]  (벡터, IS_BETA_HEADWISE)
+#   h0/ht: [N, H, D, D] fp32
+#   o:     [NK, B, L, H, D]  (NK 차원은 K 분할 결과 합산 전, NK=1 보장)
+#   u:     [B, L, H, D]      (= v - S_{t-1} k_t, backward 재사용)
+#
+# Grid: (NV, NK, N*H)
+#   i_v: V축 블록 인덱스 (0..NV-1)
+#   i_k: K축 블록 인덱스 (NK=1이라 항상 0)
+#   i_nh: 시퀀스×헤드 인덱스 → (i_n, i_h)
+#
+# Block tile: 각 program이 BV×BK 크기의 state 슬라이스 처리.
+#   BK = next_pow2(K) (K 통째)   BV = min(next_pow2(V), 8)
+# =====================================================================
 @triton.heuristics({
     'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
     'STORE_FINAL_STATE': lambda args: args['ht'] is not None,
@@ -20,15 +56,15 @@ from fla.utils import input_guard
 })
 @triton.jit(do_not_specialize=['T'])
 def fused_recurrent_delta_rule_fwd_kernel(
-    q,
-    k,
-    v,
-    u,
-    beta,
-    o,
-    h0,
-    ht,
-    cu_seqlens,
+    q,           # [B, L, H, D]
+    k,           # [B, L, H, D]
+    v,           # [B, L, H, D]
+    u,           # [B, L, H, D]  (출력: v - S k)
+    beta,        # [B, L, H] or [B, L, H, D]
+    o,           # [NK, B, L, H, D]
+    h0,          # [N, H, D, D] fp32 or None
+    ht,          # [N, H, D, D] fp32 or None
+    cu_seqlens,  # [N+1] or None
     scale,
     T,
     B: tl.constexpr,
@@ -42,52 +78,76 @@ def fused_recurrent_delta_rule_fwd_kernel(
     IS_BETA_HEADWISE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
+    # ---- 1. Program ID 분해 ----
     i_v, i_k, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i_n, i_h = i_nh // H, i_nh % H
+    i_n, i_h = i_nh // H, i_nh % H    # i_n: 시퀀스 idx, i_h: head idx
+    # varlen이면 cu_seqlens로 시퀀스 경계 조회. 아니면 균등 길이 가정.
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
         all = T
-        T = eos - bos
+        T = eos - bos     # 이 시퀀스 길이
     else:
         bos, eos = i_n * T, i_n * T + T
         all = B * T
 
-    p_q = q + (bos * H + i_h) * K + i_k * BK + tl.arange(0, BK)
-    p_k = k + (bos * H + i_h) * K + i_k * BK + tl.arange(0, BK)
-    p_v = v + (bos * H + i_h) * V + i_v * BV + tl.arange(0, BV)
-    p_u = u + (bos * H + i_h) * V + i_v * BV + tl.arange(0, BV)
+    # ---- 2. 포인터 초기화 (시퀀스 시작 + head/tile offset) ----
+    # stride: K축 element-wise → +H*K per token (각 token은 H heads × K dim 차지)
+    p_q = q + (bos * H + i_h) * K + i_k * BK + tl.arange(0, BK)        # [BK]
+    p_k = k + (bos * H + i_h) * K + i_k * BK + tl.arange(0, BK)        # [BK]
+    p_v = v + (bos * H + i_h) * V + i_v * BV + tl.arange(0, BV)        # [BV]
+    p_u = u + (bos * H + i_h) * V + i_v * BV + tl.arange(0, BV)        # [BV]
     if IS_BETA_HEADWISE:
-        p_beta = beta + (bos * H + i_h) * V + i_v * BV + tl.arange(0, BV)
+        p_beta = beta + (bos * H + i_h) * V + i_v * BV + tl.arange(0, BV)  # [BV]
     else:
-        p_beta = beta + bos * H + i_h
-    p_o = o + ((i_k * all + bos) * H + i_h) * V + i_v * BV + tl.arange(0, BV)
+        p_beta = beta + bos * H + i_h                                       # scalar
+    p_o = o + ((i_k * all + bos) * H + i_h) * V + i_v * BV + tl.arange(0, BV)  # [BV]
 
+    # ---- 3. Boundary mask (K, V가 BK, BV의 배수가 아닐 때) ----
     mask_k = (i_k * BK + tl.arange(0, BK)) < K
     mask_v = (i_v * BV + tl.arange(0, BV)) < V
-    mask_h = mask_k[None, :] & mask_v[:, None]
+    mask_h = mask_k[None, :] & mask_v[:, None]    # [BV, BK]
 
+    # ---- 4. State 초기화 ----
+    # b_h: 이 program의 state 타일 [BV, BK] fp32 누적기.
+    # 전체 state S ∈ [D, D] (V축×K축)를 V축으로만 BV씩 분할 (NK=1이라 K축은 통째).
     b_h = tl.zeros([BV, BK], dtype=tl.float32)
     if USE_INITIAL_STATE:
+        # h0 layout: [N, H, D, D] → 이 시퀀스+헤드의 K×V 평면에서 BK×BV 타일 로드.
         p_h0 = h0 + i_nh * K * V + (i_k * BK + tl.arange(0, BK)[None, :]) * V + (i_v * BV + tl.arange(0, BV)[:, None])
-        b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+        b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)    # [BV, BK]
 
+    # ---- 5. 토큰별 직렬 재귀 (T 스텝) ----
     for _ in range(0, T):
-        b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
-        b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
-        b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32) * scale
-        b_v_minus = tl.sum(b_h * b_k[None, :], axis=1)
-        b_v -= b_v_minus
+        b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)              # [BK]
+        b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)              # [BV]
+        b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32) * scale      # [BK] (×1/√D)
+
+        # delta rule 핵심: v_t에서 이전 state로 예측한 부분 빼기
+        # v_minus[v] = Σ_k S[v,k] · k_t[k]   (state 예측치)
+        b_v_minus = tl.sum(b_h * b_k[None, :], axis=1)    # [BV]
+        b_v -= b_v_minus                                   # v' = v - S k
+
+        # β 로드 (scalar or vector)
         if IS_BETA_HEADWISE:
-            b_beta = tl.load(p_beta, mask=mask_v, other=0).to(tl.float32)
+            b_beta = tl.load(p_beta, mask=mask_v, other=0).to(tl.float32)    # [BV]
         else:
-            b_beta = tl.load(p_beta).to(tl.float32)
+            b_beta = tl.load(p_beta).to(tl.float32)                          # scalar
+
+        # u 저장 (backward에서 v 재구성에 사용). u_t = v' (β 곱하기 전)
         tl.store(p_u, b_v.to(p_v.dtype.element_ty), mask=mask_v)
-        b_v *= b_beta
+        b_v *= b_beta    # gate 적용
+
+        # State outer-product update: S += v · k^T
+        # b_v[BV, None] * b_k[None, BK] → [BV, BK]
         b_h += b_k[None, :] * b_v[:, None]
+
+        # Output: o_t = S q_t  (per-tile partial)
+        # b_h[BV, BK] * b_q[None, BK] → reduce over K → [BV]
         b_o = b_h * b_q[None, :]
         b_o = tl.sum(b_o, axis=1)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
+        # 다음 토큰으로 포인터 전진 (interleaved B,L,H,D layout: stride = H·D)
         p_q += H*K
         p_k += H*K
         p_o += H*V
@@ -95,11 +155,31 @@ def fused_recurrent_delta_rule_fwd_kernel(
         p_u += H*V
         p_beta += H * (V if IS_BETA_HEADWISE else 1)
 
+    # ---- 6. Final state 저장 (디코드 캐시용) ----
     if STORE_FINAL_STATE:
         p_ht = ht + i_nh * K * V + (i_k * BK + tl.arange(0, BK)[None, :]) * V + (i_v * BV + tl.arange(0, BV)[:, None])
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
+# =====================================================================
+# Backward Triton kernel: 두 패스 구조
+#   PASS 1 (역방향 t=T-1 → 0): dh 누적, dk/dv/db 계산
+#     b_dh += q_t · do_t^T               # state gradient 누적
+#     dk_t  = b_dh · (β·v)_t            # query 분포 통한 chain
+#     dv_t  = b_dh^T · k_t              # value gradient
+#     b_dh -= k_t · dv_t^T              # state 역방향 unroll (delta 항)
+#   PASS 2 (정방향 t=0 → T-1): forward state h 재현 + dq, dk 보정
+#     dk_t -= dv_t · b_h                # state-side k 의존성 수정
+#     b_h  += k_t · (β·v)_t             # forward state 재구성
+#     dq_t  = b_h · do_t · scale         # query gradient
+#
+# Tensor 모양 (kernel 외부 관점):
+#   v: 실제로는 forward의 u (= v - S_{t-1} k) 받음. backward 식 단순화 위함.
+#   dq, dk, dv, db: NV/NK 분할 차원 포함 (외부에서 sum(0))
+#     dq: [NV, B, L, H, D]   dk: [NV, B, L, H, D]   dv: [NK, B, L, H, D]
+#     db: [NV, NK, B, L, H, D] (vec) or [NV, B, L, H] (scalar)
+#   h0/dh0/dht: [N, H, D, D] fp32
+# =====================================================================
 @triton.heuristics({
     'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
     'USE_FINAL_STATE_GRADIENT': lambda args: args['dht'] is not None,
@@ -107,18 +187,18 @@ def fused_recurrent_delta_rule_fwd_kernel(
 })
 @triton.jit(do_not_specialize=['T'])
 def fused_recurrent_delta_rule_bwd_kernel(
-    q,
-    k,
-    v,
-    beta,
-    h0,
-    dh0,
-    dht,
-    do,
-    dq,
-    dk,
-    dv,
-    db,
+    q,           # [B, L, H, D]
+    k,           # [B, L, H, D]
+    v,           # [B, L, H, D]   (= forward의 u)
+    beta,        # [B, L, H] or [B, L, H, D]
+    h0,          # [N, H, D, D] fp32 or None
+    dh0,         # [N, H, D, D] fp32 or None  (output)
+    dht,         # [N, H, D, D] fp32 or None
+    do,          # [B, L, H, D]
+    dq,          # [NV, B, L, H, D]  (output)
+    dk,          # [NV, B, L, H, D]  (output)
+    dv,          # [NK, B, L, H, D]  (output)
+    db,          # [NV, NK, B, L, H, D] or [NV, B, L, H]  (output)
     cu_seqlens,
     scale,
     B: tl.constexpr,
@@ -129,9 +209,9 @@ def fused_recurrent_delta_rule_bwd_kernel(
     BK: tl.constexpr,
     BV: tl.constexpr,
     NK: tl.constexpr,
-    IS_BETA_HEADWISE: tl.constexpr,  # whether beta is headwise vector or scalar
-    USE_INITIAL_STATE: tl.constexpr,  # whether to use dh0
-    USE_FINAL_STATE_GRADIENT: tl.constexpr,  # whether to use dht
+    IS_BETA_HEADWISE: tl.constexpr,  # beta가 headwise 벡터(True) or scalar(False)
+    USE_INITIAL_STATE: tl.constexpr,  # dh0 출력 여부
+    USE_FINAL_STATE_GRADIENT: tl.constexpr,  # dht 입력 여부
     IS_VARLEN: tl.constexpr,
 ):
     i_v, i_k, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -254,31 +334,37 @@ def fused_recurrent_delta_rule_bwd_kernel(
 
 
 def fused_recurrent_delta_rule_fwd(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor,
+    q: torch.Tensor,            # [B, L, H, D]
+    k: torch.Tensor,            # [B, L, H, D]
+    v: torch.Tensor,            # [B, L, H, D]
+    beta: torch.Tensor,         # [B, L, H] or [B, L, H, D]
     scale: float,
-    initial_state: torch.Tensor,
+    initial_state: torch.Tensor,    # [N, H, D, D] fp32 or None
     output_final_state: bool,
-    cu_seqlens: torch.LongTensor | None = None,
+    cu_seqlens: torch.LongTensor | None = None,    # [N+1]
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    B, T, H, K, V = *k.shape, v.shape[-1]
-    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    # =====================================================================
+    # Python wrapper: 그리드 계산 + 출력 텐서 할당 + Triton 커널 launch.
+    # =====================================================================
+    # 변수명 K, V는 Python 로컬 (= head_k_dim, head_v_dim). 주석 D 가정시 K == V == D.
+    B, T, H, K, V = *k.shape, v.shape[-1]    # T=L (kernel-side 명칭), K/V=D
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1     # 시퀀스 수
+    # D(K)는 통째로(BK = D), D(V)는 BV=8 단위로 분할 → state [D, D]를 V축으로 NV개 program
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 8)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
-    assert NK == 1, "NK > 1 is not supported yet"
+    assert NK == 1, "NK > 1 is not supported yet"     # K축 분할은 미지원
     num_stages = 1
     num_warps = 1
 
+    # o: [NK, B, L, H, D] (NK=1이라 squeeze 후 [B,L,H,D]로 됨)
     o = q.new_empty(NK, *v.shape)
     if output_final_state:
-        final_state = q.new_empty(N, H, K, V, dtype=torch.float32)
+        final_state = q.new_empty(N, H, K, V, dtype=torch.float32)    # [N,H,D,D] fp32
     else:
         final_state = None
 
-    grid = (NV, NK, N * H)
-    u = torch.empty_like(v)
+    grid = (NV, NK, N * H)    # (V축 블록, K축 블록, 시퀀스×헤드)
+    u = torch.empty_like(v)    # [B, L, H, D]  delta-rule 중간값 (backward 재사용)
     fused_recurrent_delta_rule_fwd_kernel[grid](
         q,
         k,
@@ -306,18 +392,23 @@ def fused_recurrent_delta_rule_fwd(
 
 
 def fused_recurrent_delta_rule_bwd(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor,
-    dht: torch.Tensor,
-    do: torch.Tensor,
+    q: torch.Tensor,            # [B, L, H, D]
+    k: torch.Tensor,            # [B, L, H, D]
+    v: torch.Tensor,            # [B, L, H, D]   ← forward의 u (= v - S_{t-1} k) 받음
+    beta: torch.Tensor,         # [B, L, H] or [B, L, H, D]
+    dht: torch.Tensor,          # [N, H, D, D]   d/d(final_state) or None
+    do: torch.Tensor,           # [B, L, H, D]   d/do
     scale: float,
-    initial_state: torch.Tensor,
+    initial_state: torch.Tensor,    # [N, H, D, D] fp32 or None
     cu_seqlens: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # =====================================================================
+    # Backward: 두 패스 (역방향 dh 누적 → 정방향 forward 재현 + dq 계산)
+    # =====================================================================
+    # K, V는 Python 로컬 (= head_k_dim, head_v_dim). D 가정시 K == V == D.
     B, T, H, K, V = *k.shape, v.shape[-1]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    # backward는 BV=32까지 (forward는 8). dq/dk/dv가 더 큰 work item 처리.
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
@@ -326,13 +417,14 @@ def fused_recurrent_delta_rule_bwd(
 
     beta_vector = beta.ndim == v.ndim
 
-    dq = q.new_empty(NV, *q.shape)
-    dk = q.new_empty(NV, *k.shape)
-    dv = q.new_empty(NK, *v.shape)
+    # 출력 텐서 (NV/NK 차원은 V/K 분할 결과 합산 전)
+    dq = q.new_empty(NV, *q.shape)    # [NV, B, L, H, D]
+    dk = q.new_empty(NV, *k.shape)    # [NV, B, L, H, D]
+    dv = q.new_empty(NK, *v.shape)    # [NK, B, L, H, D]
     if beta_vector:
-        db = q.new_empty(NV, NK, B, T, H, V)
+        db = q.new_empty(NV, NK, B, T, H, V)    # [NV, NK, B, L, H, D]
     else:
-        db = q.new_empty(NV, B, T, H)
+        db = q.new_empty(NV, B, T, H)            # [NV, B, L, H]
     grid = (NV, NK, N * H)
 
     if initial_state is not None and initial_state.requires_grad:
@@ -367,12 +459,13 @@ def fused_recurrent_delta_rule_bwd(
         num_warps=num_warps,
         num_stages=num_stages,
     )
-    dq = dq.sum(0)
-    dk = dk.sum(0)
-    dv = dv.sum(0)
-    db = db.sum((0, 1)) if beta_vector else db.sum(0)
+    # NV/NK 분할 차원 합산 → 최종 gradient
+    dq = dq.sum(0)    # [B, L, H, D]
+    dk = dk.sum(0)    # [B, L, H, D]
+    dv = dv.sum(0)    # [B, L, H, D]
+    db = db.sum((0, 1)) if beta_vector else db.sum(0)    # [B,L,H,D] or [B,L,H]
 
-    return dq, dk, dv, db, dh0
+    return dq, dk, dv, db, dh0    # dh0: [N,H,D,D] fp32 or None
 
 
 class FusedRecurrentFunction(torch.autograd.Function):
@@ -437,35 +530,51 @@ class FusedRecurrentFunction(torch.autograd.Function):
 
 @torch.compiler.disable
 def fused_recurrent_delta_rule(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor = None,
-    scale: float = None,
-    initial_state: torch.Tensor = None,
+    q: torch.Tensor,                # [B, L, H, D]  queries
+    k: torch.Tensor,                # [B, L, H, D]  keys
+    v: torch.Tensor,                # [B, L, H, D]  values
+    beta: torch.Tensor = None,      # [B, L, H] or [B, L, H, D]
+    scale: float = None,            # default = 1/√D
+    initial_state: torch.Tensor = None,    # [N, H, D, D] fp32 or None
     output_final_state: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
-    cu_seqlens: torch.LongTensor | None = None,
+    cu_seqlens: torch.LongTensor | None = None,    # [N+1]
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # =====================================================================
+    # 공개 entry point: token-by-token recurrent DeltaNet (단일 Triton kernel)
+    #
+    # 디코드/짧은 시퀀스(L ≤ 64)에 적합. L 큰 학습은 chunk_delta_rule 추천.
+    #
+    # 알고리즘 (per-token):
+    #   v'_t = v_t - S_{t-1} k_t
+    #   S_t  = S_{t-1} + β_t v'_t k_t^T          ← state outer-product update
+    #   o_t  = S_t q_t · scale
+    #
+    # 단일 kernel에 모든 step 직렬 실행 → launch overhead 1번. L 작을수록 유리.
+    #
+    # Returns:
+    #   o:           [B, L, H, D]
+    #   final_state: [N, H, D, D] fp32 (output_final_state=True)
+    # =====================================================================
     r"""
     Args:
         q (torch.Tensor):
-            queries of shape `[B, T, H, K]`.
+            queries of shape `[B, L, H, D]`.
         k (torch.Tensor):
-            keys of shape `[B, T, H, K]`.
+            keys of shape `[B, L, H, D]`.
         v (torch.Tensor):
-            values of shape `[B, T, H, V]`.
+            values of shape `[B, L, H, D]`.
         beta (torch.Tensor):
-            betas of shape `[B, T, H]`.
+            betas of shape `[B, L, H]`.
         scale (Optional[float]):
             Scale factor for the RetNet attention scores.
-            If not provided, it will default to `1 / sqrt(K)`. Default: `None`.
+            If not provided, it will default to `1 / sqrt(D)`. Default: `None`.
         initial_state (Optional[torch.Tensor]):
-            Initial state of shape `[N, H, K, V]` for `N` input sequences.
+            Initial state of shape `[N, H, D, D]` for `N` input sequences.
             For equal-length input sequences, `N` equals the batch size `B`.
             Default: `None`.
         output_final_state (Optional[bool]):
-            Whether to output the final state of shape `[N, H, K, V]`. Default: `False`.
+            Whether to output the final state of shape `[N, H, D, D]`. Default: `False`.
         use_qk_l2norm_in_kernel (Optional[bool]):
             Whether to use L2 normalization in the kernel. Default: `False`.
         cu_seqlens (torch.LongTensor):
@@ -474,9 +583,9 @@ def fused_recurrent_delta_rule(
 
     Returns:
         o (torch.Tensor):
-            Outputs of shape `[B, T, H, V]`.
+            Outputs of shape `[B, L, H, D]`.
         final_state (torch.Tensor):
-            Final state of shape `[N, H, K, V]` if `output_final_state=True` else `None`.
+            Final state of shape `[N, H, D, D]` if `output_final_state=True` else `None`.
 
     Examples::
         >>> import torch
@@ -484,12 +593,13 @@ def fused_recurrent_delta_rule(
         >>> from einops import rearrange
         >>> from fla.ops.delta_rule import fused_recurrent_delta_rule
         # inputs with equal lengths
-        >>> B, T, H, K, V = 4, 2048, 4, 512, 512
-        >>> q = torch.randn(B, T, H, K, device='cuda')
-        >>> k = F.normalize(torch.randn(B, T, H, K, device='cuda'), p=2, dim=-1)
-        >>> v = torch.randn(B, T, H, V, device='cuda')
-        >>> beta = torch.rand(B, T, H, device='cuda').sigmoid()
-        >>> h0 = torch.randn(B, H, K, V, device='cuda')
+        # 주: 아래 예시는 head_k_dim == head_v_dim == D 가정 (K dim = V dim 통일).
+        >>> B, L, H, D = 4, 2048, 4, 512
+        >>> q = torch.randn(B, L, H, D, device='cuda')
+        >>> k = F.normalize(torch.randn(B, L, H, D, device='cuda'), p=2, dim=-1)
+        >>> v = torch.randn(B, L, H, D, device='cuda')
+        >>> beta = torch.rand(B, L, H, device='cuda').sigmoid()
+        >>> h0 = torch.randn(B, H, D, D, device='cuda')
         >>> o, ht = fused_recurrent_delta_rule(
             q, k, v, beta,
             initial_state=h0,
