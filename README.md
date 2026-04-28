@@ -18,6 +18,7 @@
 | [fla/layers/delta_net.py](./fla/layers/delta_net.py) | DeltaNet Layer — Q/K/V projection, ShortConv, packed sequence 처리, forward 파이프라인 |
 | [fla/ops/delta_rule/chunk.py](./fla/ops/delta_rule/chunk.py) | 청크 단위 forward/backward — WY prep → state recurrence → output, autograd 함수 포함 |
 | [fla/ops/delta_rule/fused_recurrent.py](./fla/ops/delta_rule/fused_recurrent.py) | 토큰 단위 fused recurrent Triton 커널 — 짧은 시퀀스/디코딩용 |
+| [fla/ops/common/chunk_delta_h.py](./fla/ops/common/chunk_delta_h.py) | 청크 간 hidden state 전파 Triton 커널 — WY 압축 update, gated 변형(g/gk) 포함, SPMD grid 분할 설명 |
 
 차원 표기는 학습 편의를 위해 `[B, L, H, D]` 표기법으로 통일했습니다 (B=batch, L=sequence length, H=heads, D=per-head dim).
 
