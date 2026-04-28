@@ -1,3 +1,5 @@
+.omc/
+.docker/
 # test file
 test.py
 
